@@ -3,7 +3,8 @@ config {
     dependencies: [
       "assert_ext_question_not_empty",
       "assert_LookupQuestionCategory_not_empty",
-      "assert_LookupQuestionType_not_empty",  
+      "assert_LookupQuestionType_not_empty",
+      "assert_DimQuestion_lookups_not_null"  
     ],
     bigquery: {
       partitionBy: "DATE(q_createddate)",

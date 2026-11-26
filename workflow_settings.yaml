@@ -4,3 +4,5 @@ defaultDataset: aman_test
 # default dataset should be changed to production dataset in main branch
 defaultAssertionDataset: aman_test
 dataformCoreVersion: 3.0.52
+vars:
+  snapshot_mode: backfill

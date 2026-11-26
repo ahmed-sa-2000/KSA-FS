@@ -69,3 +69,14 @@ assertions.assertNotEmpty("LookupAccountStatus");
 assertions.assertNotEmpty("LookupNatheerStatus");
 assertions.assertNotEmpty("LookupCustomerStatus");
 
+assertions.assertLookupsNotNull({
+  model: "DimQuestion",
+  source: "ext_question",
+  sourceKey: "id",
+  checks: [
+    { fkColumn: "questiontypeid",     lookup: "LookupQuestionType",     lookupKey: "id",
+      lookupColumn: ["type_name"] },        // ← several columns from the same lookup
+    { fkColumn: "questioncategoryid", lookup: "LookupQuestionCategory", lookupKey: "id",
+      lookupColumn: "category_name" },                           // ← one column still works
+  ],
+});
