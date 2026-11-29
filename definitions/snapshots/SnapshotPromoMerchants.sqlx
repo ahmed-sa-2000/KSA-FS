@@ -1,0 +1,160 @@
+config {
+  type: "incremental",
+  schema: "aman_test",
+  uniqueKey: ["id", "_change_seq", "_src_ts"],
+  protected: true,                      // history lives only here: block --full-refresh
+  bigquery: {
+    partitionBy: "RANGE_BUCKET(is_current, GENERATE_ARRAY(0, 2, 1))",
+    clusterBy: ["id", "_change_seq", "valid_from"] 
+    }
+}
+
+js {
+  // non-key columns of promotion.promomerchants
+  const cols = [
+    "merchantid", "promoid", "isactive", "createdby", "createddate",
+    "lastmodifiedby", "lastmodifieddate"
+  ];
+
+  // ---- Run mode ------------------------------------------------------------
+  // Set with compilation variables (workflow_settings.yaml `vars:` or run overrides):
+  //   snapshot_mode : "incremental" (default) | "backfill"
+  // backfill    : rebuilds every version from the CDC view (current snapshot is not used as seed;
+  //               MERGE overwrites rows by key). INSERT events get the adjusted valid_from
+  //               below; all other events keep source_timestamp.
+  // incremental : normal run; valid_from = source_timestamp.
+  const vars = dataform.projectConfig.vars || {};
+  const mode = vars.snapshot_mode || "incremental";
+  if (!["incremental", "backfill"].includes(mode)) {
+    throw new Error(`snapshot_mode must be "incremental" or "backfill", got "${mode}"`);
+  }
+
+  // valid_from rules
+  const srcTs = "TIMESTAMP_MILLIS(datastream_metadata.source_timestamp)";
+  const bizTs = "COALESCE(lastmodifieddate, createddate)";
+  // within 1 sec of each other -> the later one; 1 sec or more apart -> the earlier one
+  const backfillValidFrom = `CASE
+        WHEN ${bizTs} IS NULL THEN ${srcTs}
+        -- WHEN ABS(TIMESTAMP_DIFF(${srcTs}, ${bizTs}, MILLISECOND)) < 1000
+        --   THEN LEAST(${srcTs}, ${bizTs})
+        ELSE LEAST(${srcTs}, ${bizTs})
+      END`;
+  const validFrom = mode === "backfill"
+    ? `IF(datastream_metadata.change_type = 'INSERT',   -- backfill rows are INSERTs
+         ${backfillValidFrom},
+         ${srcTs})`
+    : srcTs;
+  const useSeed = mode === "incremental";
+}
+
+/*
+  Event identity : (id, change_sequence_number, source_timestamp)
+                   change_sequence_number can be NULL (e.g. backfill), so
+                   source_timestamp is part of the key and the tie-breaker.
+  Ordering       : change_sequence_number, then source_timestamp (tie-breaker).
+                   Written out in 4 places below; keep them in sync if it changes:
+                     seed_all (DESC), delta (x2 "newer than"), versioned (window).
+                   CSN text order is correct: it starts with source_timestamp in
+                   fixed-width hex (11 chars). Empty CSN (e.g. backfill) sorts first.
+  valid_from     : incremental mode -> source_timestamp of the event, as TIMESTAMP
+                   backfill mode    -> for INSERT events:
+                     biz = COALESCE(createddate, lastmodifieddate)
+                     |source_timestamp - biz| <  1 sec -> GREATEST(source_timestamp, biz)
+                     |source_timestamp - biz| >= 1 sec -> LEAST(source_timestamp, biz)
+                     biz NULL                          -> source_timestamp
+  Deletes        : DELETE / UPDATE-DELETE do not create a row. They close the current
+                   version: valid_to = delete time, is_current = FALSE, is_deleted = TRUE.
+                   A later re-insert of the key starts a new version.
+  Updates        : every event is a version; no column is ignored.
+*/
+
+WITH
+src AS (
+  SELECT
+    id,
+    ${cols.join(", ")},
+    COALESCE(datastream_metadata.change_sequence_number, '')    AS _change_seq,
+    TIMESTAMP_MILLIS(datastream_metadata.source_timestamp)      AS _src_ts,
+    ${validFrom} AS _valid_from,
+    -- DELETE = row deleted; UPDATE-DELETE = before-image of a PK change (old key gone)
+    datastream_metadata.change_type IN ('DELETE', 'UPDATE-DELETE') AS _is_deleted,
+    CAST(NULL AS STRING) AS changing_columns,
+    FALSE AS _is_seed
+  FROM ${ref("int_promomerchants")}
+  WHERE
+      ${when(incremental(), `CAST(datastream_metadata.change_sequence_number AS STRING) > (SELECT COALESCE(MAX(_change_seq), CAST('' AS STRING)) FROM  ${self()})`, `TRUE`)}   
+    AND 
+      datastream_metadata.source_timestamp IS NOT NULL
+  --  dedupe on key + CSN + source_timestamp
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY id,
+                 COALESCE(datastream_metadata.change_sequence_number, ''),
+                 datastream_metadata.source_timestamp
+    ORDER BY datastream_metadata.uuid
+  ) = 1
+),
+
+seed_all AS (  -- latest snapshot row per key: the current row, or the row closed by a delete
+               -- (empty on the first run and in backfill mode)
+  ${when(incremental() && useSeed,
+    `SELECT id, ${cols.join(", ")}, _change_seq, _src_ts,
+            valid_from AS _valid_from, changing_columns,
+            is_deleted AS _seed_deleted
+     FROM ${self()}
+     WHERE is_current = 1
+     QUALIFY ROW_NUMBER() OVER (PARTITION BY id ORDER BY _change_seq DESC, _src_ts DESC) = 1`,
+    `SELECT id, ${cols.join(", ")}, _change_seq, _src_ts,
+            _valid_from, CAST(NULL AS STRING) AS changing_columns,
+            FALSE AS _seed_deleted
+     FROM src
+     WHERE FALSE`)}
+),
+
+seed AS (   -- only live current rows take part in the version chain
+  SELECT id, ${cols.join(", ")}, _change_seq, _src_ts, _valid_from,
+         _seed_deleted AS _is_deleted, changing_columns, TRUE AS _is_seed
+  FROM seed_all
+),
+
+delta AS (  -- events newer than the latest snapshot row, or brand-new keys
+  SELECT s.id, ${cols.map(c => "s." + c).join(", ")}, s._change_seq, s._src_ts,
+         s._valid_from, s._is_deleted,
+         CAST(NULL AS STRING) AS changing_columns, FALSE AS _is_seed
+  FROM src AS s
+    LEFT JOIN seed AS t USING (id)
+  WHERE t.id IS NULL                                   -- new key
+    OR (s._change_seq > t._change_seq)
+    OR (s._change_seq = t._change_seq AND s._src_ts > t._src_ts)
+),
+
+unioned AS (
+  SELECT * FROM seed
+  UNION ALL
+  SELECT * FROM delta
+),
+
+versioned AS ( 
+  SELECT *,
+         LEAD(_valid_from) OVER w   AS _next_valid_from,
+         LEAD(1) OVER w IS NULL     AS _is_last,
+         LAG(STRUCT(${cols.join(", ")})) OVER w AS _prev
+  FROM unioned
+  WINDOW w AS (PARTITION BY id ORDER BY _change_seq, _src_ts)
+)
+
+SELECT
+  id,
+  ${cols.join(", ")},
+  _change_seq,
+  _src_ts,
+  _valid_from                         AS valid_from,
+  _next_valid_from                    AS valid_to,
+  CAST(_is_last AS INT64)             AS is_current,
+  _is_deleted                         AS is_deleted,
+  IF(_is_seed, changing_columns,
+     IF(_prev IS NULL, NULL,
+        NULLIF(ARRAY_TO_STRING([
+          ${cols.map(c => `IF(TO_JSON_STRING(_prev.${c}) != TO_JSON_STRING(${c}), '${c}', NULL)`).join(",\n          ")}
+        ], ','), ''))
+  ) AS changing_columns
+FROM versioned
