@@ -1,3 +1,5 @@
+// Tables Dataform reads but does not own.
+const project = dataform.projectConfig.defaultDatabase; // rifd-datascience-sa
 
 const merchant_db_sources = [
   "int_dealers",
@@ -74,8 +76,13 @@ allSources
   .filter(Boolean) // Drops any accidental empty strings, nulls, or undefined values
   .forEach((table) => {
     declare({
-      database: "rifd-datascience-sa",
+      database: project,
       schema: "Staging_Tables",
       name: table,
     });
   });
+
+
+// Health-check tables (created by DDL; NiFi writes hc_watermarks and the parquet files)
+declare({ database: project, schema: "Staging_Tables", name: "hc_watermarks" });
+declare({ database: project, schema: "Staging_Tables", name: "hc_source_results_ext" });

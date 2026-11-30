@@ -1,0 +1,68 @@
+config {
+  type: "table",
+  schema: "aman_test",
+  tags: ["healthcheck"],
+  assertions: {
+    // Runs right after this table is built; fails the workflow if any row is not PASS.
+    rowConditions: ["status = 'PASS'"]
+  },
+  description: "SIMPLE tables (is_complex = false). Grain: one row per table per metric for the latest source run. pre_operations runs each table's hc_watermarks.destination_sql and keeps the results in a script variable (no working table); the SELECT joins them with the source metrics from the parquet external table. Adding a simple table = one row in hc_watermarks."
+}
+
+pre_operations {
+
+  DECLARE destination_json STRING;
+  DECLARE destination_results ARRAY<STRUCT<schema_name STRING, table_name STRING, destination_result_json STRING>>
+    DEFAULT ARRAY<STRUCT<schema_name STRING, table_name STRING, destination_result_json STRING>>[];
+
+  FOR r IN (
+    SELECT
+      w.schema_name,
+      w.source_table_name,
+      w.destination_sql,
+      CAST(s.cutoff_date AS STRING) AS cutoff_date
+    FROM ${ref("hc_watermarks")} AS w
+    JOIN ${ref("hc_source_results_ext")} AS s
+      ON  s.schema_name = w.schema_name
+      AND s.table_name  = w.source_table_name
+    WHERE w.is_enabled
+      AND NOT COALESCE(w.is_complex, FALSE)
+      AND w.destination_sql IS NOT NULL
+  )
+  DO
+    EXECUTE IMMEDIATE REPLACE(r.destination_sql, '{cutoff_date}', r.cutoff_date) INTO destination_json;
+
+    SET destination_results = ARRAY_CONCAT(
+      destination_results,
+      [STRUCT(r.schema_name AS schema_name, r.source_table_name AS table_name, destination_json AS destination_result_json)]
+    );
+  END FOR;
+}
+
+WITH
+
+expected AS (
+  SELECT schema_name, source_table_name AS table_name
+  FROM ${ref("hc_watermarks")}
+  WHERE is_enabled AND NOT COALESCE(is_complex, FALSE)
+),
+
+source_metrics AS (
+  ${hc.sourceMetrics(ref("hc_source_results_ext"))}
+),
+
+destination_metrics AS (
+  SELECT
+    d.schema_name,
+    d.table_name,
+    JSON_VALUE(e, '$.metric_key') AS metric_key,
+    JSON_VALUE(e, '$.value')      AS destination_value
+  FROM UNNEST(destination_results) AS d,          
+    UNNEST(JSON_QUERY_ARRAY(d.destination_result_json)) AS e
+),
+
+${hc.compare("expected", "source_metrics", "destination_metrics")}
+
+post_operations {
+  ${hc.statusUpdate(self(), ref("hc_watermarks"))}
+}
