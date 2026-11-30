@@ -18,8 +18,7 @@ pre_operations {
     SELECT
       w.schema_name,
       w.source_table_name,
-      w.destination_sql,
-      CAST(s.cutoff_date AS STRING) AS cutoff_date
+      w.destination_sql
     FROM ${ref("hc_watermarks")} AS w
       JOIN ${ref("ext_hc_source_results")} AS s
         ON  s.schema_name = w.schema_name
@@ -29,7 +28,7 @@ pre_operations {
       AND w.destination_sql IS NOT NULL
   )
   DO
-    EXECUTE IMMEDIATE REPLACE(r.destination_sql, '{cutoff_date}', r.cutoff_date) INTO destination_json;
+    EXECUTE IMMEDIATE r.destination_sql INTO destination_json;
 
     SET destination_results = ARRAY_CONCAT(
       destination_results,
@@ -39,7 +38,6 @@ pre_operations {
 }
 
 WITH
-
 expected AS (
   SELECT schema_name, source_table_name AS table_name
   FROM ${ref("hc_watermarks")}

@@ -11,7 +11,6 @@ function sourceMetrics(extRef) {
   SELECT
     s.schema_name,
     s.table_name,
-    DATE(s.cutoff_date)              AS cutoff_date,
     JSON_VALUE(e, '$.metric_key')    AS metric_key,
     JSON_VALUE(e, '$.value')         AS source_value
   FROM ${extRef} AS s,
@@ -32,7 +31,6 @@ hc_joined AS (
     COALESCE(s.schema_name, c.schema_name) AS schema_name,
     COALESCE(s.table_name,  c.table_name)  AS table_name,
     COALESCE(s.metric_key,  c.metric_key)  AS metric_key,
-    s.cutoff_date,
     s.source_value,
     c.destination_value,
     s.metric_key IS NOT NULL               AS in_source,
@@ -48,7 +46,6 @@ SELECT
   j.schema_name,
   j.table_name,
   j.metric_key,
-  j.cutoff_date,
   j.source_value,
   j.destination_value,
   SAFE_CAST(j.destination_value AS BIGNUMERIC) - SAFE_CAST(j.source_value AS BIGNUMERIC) AS diff,   -- destination minus source
@@ -73,7 +70,7 @@ UNION ALL
 
 -- Expected table with no parquet result at all
 SELECT
-  x.schema_name, x.table_name, CAST(NULL AS STRING), CAST(NULL AS DATE),
+  x.schema_name, x.table_name, CAST(NULL AS STRING),
   CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(NULL AS BIGNUMERIC),
   'FAIL', 'NO_SOURCE_RESULT', CURRENT_TIMESTAMP()
 FROM ${expectedCte} AS x
