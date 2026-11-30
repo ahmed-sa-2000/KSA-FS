@@ -22,9 +22,9 @@ pre_operations {
       w.destination_sql,
       CAST(s.cutoff_date AS STRING) AS cutoff_date
     FROM ${ref("hc_watermarks")} AS w
-    JOIN ${ref("hc_source_results_ext")} AS s
-      ON  s.schema_name = w.schema_name
-      AND s.table_name  = w.source_table_name
+      JOIN ${ref("ext_hc_source_results")} AS s
+        ON  s.schema_name = w.schema_name
+        AND s.table_name  = w.source_table_name
     WHERE w.is_enabled
       AND NOT COALESCE(w.is_complex, FALSE)
       AND w.destination_sql IS NOT NULL
@@ -48,7 +48,7 @@ expected AS (
 ),
 
 source_metrics AS (
-  ${hc.sourceMetrics(ref("hc_source_results_ext"))}
+  ${hc.sourceMetrics(ref("ext_hc_source_results"))}
 ),
 
 destination_metrics AS (
