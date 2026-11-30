@@ -1,6 +1,5 @@
 config {
   type: "table",
-  schema: "aman_test",
   tags: ["healthcheck"],
   assertions: {
     // Runs right after this table is built; fails the workflow if any row is not PASS.
