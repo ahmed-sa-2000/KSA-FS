@@ -1,6 +1,5 @@
 config {
     type: "incremental",
-    schema: "Lookups",
     uniqueKey: ["id"],
     onSchemaChange: "EXTEND",
     tags: ["incremental"],
