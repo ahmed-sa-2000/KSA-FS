@@ -1,6 +1,7 @@
 config {
   type: "incremental",
   uniqueKey: ["id", "__valid_from__", "__change_seq__"],
+  tags: ["snapshot"],
   onSchemaChange: "EXTEND",
   protected: true,                      // history lives only here: block --full-refresh
   bigquery: {
@@ -19,7 +20,7 @@ js {
   //               below; all other events keep source_timestamp.
   // incremental : normal run; valid_from = source_timestamp.
   const vars = dataform.projectConfig.vars || {};
-  const mode = "incremental";
+  const mode = "backfill";
   if (!["incremental", "backfill"].includes(mode)) {
     throw new Error(`snapshot_mode must be "incremental" or "backfill", got "${mode}"`);
   }

@@ -3,6 +3,7 @@ config {
     schema: "Lookups",
     uniqueKey: ["id"],
     onSchemaChange: "EXTEND",
+    tags: ["incremental"],
     bigquery: {
         partitionBy: "DATE(created_date)",
         clusterBy: [

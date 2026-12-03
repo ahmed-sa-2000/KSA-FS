@@ -2,6 +2,7 @@ config {
     type: "incremental",
     uniqueKey: ["pm_id"],
     onSchemaChange: "EXTEND",
+    tags: ["incremental"],
     bigquery: {
         partitionBy: "DATE(pm_createddate)",
         clusterBy: ["pm_promoid", "pm_merchantid"]

@@ -9,6 +9,7 @@ config {
     ],
     uniqueKey: ["c_id"],
     onSchemaChange: "EXTEND",
+    tags: ["incremental"],
     bigquery: {
         partitionBy: "DATE(c_createddate)",
         clusterBy: ["c_id"]

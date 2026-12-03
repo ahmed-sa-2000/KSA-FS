@@ -1,6 +1,7 @@
 config {
   type: "incremental",
   uniqueKey: ["id", "__valid_from__", "__change_seq__"],
+  tags: ["snapshot"],
   onSchemaChange: "EXTEND",
   protected: true,                      // history lives only here: block --full-refresh
   bigquery: {

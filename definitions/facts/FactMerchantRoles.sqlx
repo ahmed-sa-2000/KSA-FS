@@ -2,6 +2,7 @@ config {
     type: "incremental",
     uniqueKey: ["mr_id"],
     onSchemaChange: "EXTEND",
+    tags: ["incremental"],
     dependencies: [
         "assert_DimMerchantUsers_not_empty"
     ],

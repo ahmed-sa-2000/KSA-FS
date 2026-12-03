@@ -2,6 +2,7 @@ config {
     type: "incremental",
     uniqueKey: ["d_dealerid"],
     onSchemaChange: "EXTEND",
+    tags: ["incremental"],
     bigquery: {
         partitionBy: "DATE(created_date)",
         clusterBy: ["d_dealerid", "d_name"]

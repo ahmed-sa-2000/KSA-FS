@@ -2,6 +2,7 @@ config {
   type: "incremental",
   uniqueKey: ["id", "__valid_from__", "__change_seq__"],
   onSchemaChange: "EXTEND",
+  tags: ["snapshot"],
   protected: true,                      // history lives only here: block --full-refresh
   bigquery: {
     partitionBy: "DATE(__valid_from__)",

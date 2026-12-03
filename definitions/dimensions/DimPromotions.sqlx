@@ -2,6 +2,7 @@ config {
     type: "incremental",
     uniqueKey: ["p_promoid"],
     onSchemaChange: "EXTEND",
+    tags: ["incremental"],
     dependencies: [
         "assert_DimPromotionTypes_not_empty",
         "assert_LookupPromoStage_not_empty"

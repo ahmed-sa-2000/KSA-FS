@@ -2,6 +2,7 @@ config {
     type: "incremental",
     uniqueKey: ["ds_id"],
     onSchemaChange: "EXTEND",
+    tags: ["incremental"],
     dependencies: [
         "assert_LookupDealers_not_empty"
     ],

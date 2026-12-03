@@ -2,6 +2,7 @@ config {
     type: "incremental",
     uniqueKey: ["installmentitem_id"],
     onSchemaChange: "EXTEND",
+    tags: ["incremental"],
     dependencies: [
         "assert_LookupInstallmentItemStatus_not_empty",
         "assert_FactInstallmentDetails_not_empty"

@@ -2,6 +2,7 @@ config {
     type: "incremental",
     uniqueKey: ["automation_id"],
     onSchemaChange: "EXTEND",
+    tags: ["incremental"],
     bigquery: {
         partitionBy: "DATE(eval_date)",
         clusterBy: [

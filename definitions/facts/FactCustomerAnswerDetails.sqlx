@@ -2,6 +2,7 @@ config {
     type: "incremental",
     uniqueKey: ["cad_id"],
     onSchemaChange: "EXTEND",
+    tags: ["incremental"],
     bigquery: {
         partitionBy: "DATE(cad_createddate)",
         clusterBy: [
