@@ -1,24 +1,16 @@
 config {
   type: "incremental",
-  schema: "aman_test",
-  uniqueKey: ["id", "_change_seq", "_src_ts"],
+  uniqueKey: ["id", "__valid_from__", "__change_seq__"],
+  onSchemaChange: "EXTEND",
   protected: true,                      // history lives only here: block --full-refresh
   bigquery: {
-    partitionBy: "RANGE_BUCKET(is_current, GENERATE_ARRAY(0, 2, 1))",
-    clusterBy: ["id", "_change_seq", "valid_from"] 
+    partitionBy: "DATE(__valid_from__)",
+    clusterBy: ["id", "__valid_from__", "__change_seq__"]
     }
 }
 
-js {
-  // non-key columns of loan.installments
-  const cols = [
-    "programid", "customerid", "customermobile", "sourceid", "approvedamount",
-    "balance", "status", "createdby", "createddate", "lastmodifiedby",
-    "lastmodifieddate", "neededamount", "maxdbrcanexist", "automationid",
-    "flaterate", "maxmonthlyinstallmentcanpaid", "score", "maxtenormonths",
-    "downpaymentpercent"
-  ];
 
+js {
   // ---- Run mode ------------------------------------------------------------
   // Set with compilation variables (workflow_settings.yaml `vars:` or run overrides):
   //   snapshot_mode : "incremental" (default) | "backfill"
@@ -27,7 +19,7 @@ js {
   //               below; all other events keep source_timestamp.
   // incremental : normal run; valid_from = source_timestamp.
   const vars = dataform.projectConfig.vars || {};
-  const mode = vars.snapshot_mode || "incremental";
+  const mode = "backfill";
   if (!["incremental", "backfill"].includes(mode)) {
     throw new Error(`snapshot_mode must be "incremental" or "backfill", got "${mode}"`);
   }
@@ -51,6 +43,13 @@ js {
 }
 
 /*
+  Columns        : not listed anywhere. The pre_operations DECLARE reads the column names of the
+                   CDC table into the script variable `cols`. The data columns travel through the
+                   CTEs as `SELECT * EXCEPT(...)` and are matched by name (UNION ALL BY NAME).
+                   `cols` is only used to find which columns changed between two versions
+                   (changing_columns), by looking each name up in the TO_JSON() of the row.
+                   Everything the query adds starts with "_" or is one of: valid_from, valid_to,
+                   is_current, is_deleted, changing_columns; source columns must not use these names.
   Event identity : (id, change_sequence_number, source_timestamp)
                    change_sequence_number can be NULL (e.g. backfill), so
                    source_timestamp is part of the key and the tie-breaker.
@@ -71,23 +70,45 @@ js {
   Updates        : every event is a version; no column is ignored.
 */
 
+pre_operations {
+
+    DECLARE previous_ingestion_time TIMESTAMP DEFAULT (
+      ${when(
+            incremental(),
+            `SELECT COALESCE(MAX(cdc_ingestion_time), TIMESTAMP '1970-01-01 00:00:00+00')
+             FROM ${self()}`,
+            `SELECT TIMESTAMP '1970-01-01 00:00:00+00'`
+        )}
+    );
+
+  -- every column of the CDC table except Datastream's own; used for change detection
+  DECLARE cols ARRAY<STRING> DEFAULT (
+    SELECT ARRAY_AGG(column_name ORDER BY ordinal_position)
+    FROM `CDC_Tables.INFORMATION_SCHEMA.COLUMNS`
+    WHERE table_name = 'loan_schema_installments'
+      AND column_name NOT IN ('_PARTITIONTIME', 'datastream_metadata', 'id')
+  );
+}
+
 WITH
 src AS (
   SELECT
-    id,
-    ${cols.join(", ")},
-    COALESCE(datastream_metadata.change_sequence_number, '')    AS _change_seq,
-    TIMESTAMP_MILLIS(datastream_metadata.source_timestamp)      AS _src_ts,
-    ${validFrom} AS _valid_from,
-    -- DELETE = row deleted; UPDATE-DELETE = before-image of a PK change (old key gone)
-    datastream_metadata.change_type IN ('DELETE', 'UPDATE-DELETE') AS _is_deleted,
-    CAST(NULL AS STRING) AS changing_columns,
-    FALSE AS _is_seed
-  FROM ${ref("int_installments")}
+    * EXCEPT (datastream_metadata),
+    COALESCE(datastream_metadata.change_sequence_number, '')        AS __change_seq__,
+    TIMESTAMP_MILLIS(datastream_metadata.source_timestamp)          AS __src_ts__,
+    datastream_metadata.change_type                                 AS __change_type__,
+    _PARTITIONTIME                                                  AS cdc_ingestion_time,
+    ${validFrom}                                                    AS __valid_from__,
+    datastream_metadata.change_type IN ('DELETE', 'UPDATE-DELETE')  AS __is_deleted__,
+    CAST(NULL AS STRING)                                            AS __changing_columns__,
+    FALSE                                                           AS _is_seed
+  FROM ${ref("loan_schema_installments")}
   WHERE
-      ${when(incremental(), `CAST(datastream_metadata.change_sequence_number AS STRING) > (SELECT COALESCE(MAX(_change_seq), CAST('' AS STRING)) FROM  ${self()})`, `TRUE`)}   
-    AND 
+      ${when(incremental(), `(_PARTITIONTIME >= previous_ingestion_time) AND (_PARTITIONTIME IS NOT NULL)`, `TRUE`)}
+    AND
       datastream_metadata.source_timestamp IS NOT NULL
+    AND 
+      _PARTITIONTIME IS NOT NULL
   --  dedupe on key + CSN + source_timestamp
   QUALIFY ROW_NUMBER() OVER (
     PARTITION BY id,
@@ -100,64 +121,63 @@ src AS (
 seed_all AS (  -- latest snapshot row per key: the current row, or the row closed by a delete
                -- (empty on the first run and in backfill mode)
   ${when(incremental() && useSeed,
-    `SELECT id, ${cols.join(", ")}, _change_seq, _src_ts,
-            valid_from AS _valid_from, changing_columns,
-            is_deleted AS _seed_deleted
+    `SELECT * EXCEPT (__valid_to__, __is_current__, __is_deleted__, etl_timestamp),
+            __is_deleted__ AS _seed_deleted
      FROM ${self()}
-     WHERE is_current = 1
-     QUALIFY ROW_NUMBER() OVER (PARTITION BY id ORDER BY _change_seq DESC, _src_ts DESC) = 1`,
-    `SELECT id, ${cols.join(", ")}, _change_seq, _src_ts,
-            _valid_from, CAST(NULL AS STRING) AS changing_columns,
+     WHERE __is_current__ = 1
+     QUALIFY ROW_NUMBER() OVER (PARTITION BY id ORDER BY __change_seq__ DESC, __src_ts__ DESC) = 1`,
+    `SELECT * EXCEPT (__is_deleted__, _is_seed),
             FALSE AS _seed_deleted
      FROM src
      WHERE FALSE`)}
 ),
 
 seed AS (   -- only live current rows take part in the version chain
-  SELECT id, ${cols.join(", ")}, _change_seq, _src_ts, _valid_from,
-         _seed_deleted AS _is_deleted, changing_columns, TRUE AS _is_seed
+  SELECT * EXCEPT (_seed_deleted),
+         _seed_deleted AS __is_deleted__,
+         TRUE AS _is_seed
   FROM seed_all
 ),
 
 delta AS (  -- events newer than the latest snapshot row, or brand-new keys
-  SELECT s.id, ${cols.map(c => "s." + c).join(", ")}, s._change_seq, s._src_ts,
-         s._valid_from, s._is_deleted,
-         CAST(NULL AS STRING) AS changing_columns, FALSE AS _is_seed
+  SELECT s.*
   FROM src AS s
     LEFT JOIN seed AS t USING (id)
   WHERE t.id IS NULL                                   -- new key
-    OR (s._change_seq > t._change_seq)
-    OR (s._change_seq = t._change_seq AND s._src_ts > t._src_ts)
+    OR (s.__change_seq__ > t.__change_seq__)
+    OR (s.__change_seq__ = t.__change_seq__ AND s.__src_ts__ > t.__src_ts__)
 ),
 
 unioned AS (
-  SELECT * FROM seed
-  UNION ALL
   SELECT * FROM delta
+  LEFT UNION ALL BY NAME
+  SELECT * FROM seed
+  
 ),
 
 versioned AS (  -- every event is a version; nothing is filtered out
-  SELECT *,
-         LEAD(_valid_from) OVER w   AS _next_valid_from,
-         LEAD(1) OVER w IS NULL     AS _is_last,
-         LAG(STRUCT(${cols.join(", ")})) OVER w AS _prev
-  FROM unioned
-  WINDOW w AS (PARTITION BY id ORDER BY _change_seq, _src_ts)
+  SELECT u.*,
+         LEAD(__valid_from__) OVER w   AS _next_valid_from,
+         LEAD(1) OVER w IS NULL     AS __is_last__,
+         LAG(TO_JSON(u)) OVER w     AS __prev_json__
+  FROM unioned AS u
+  WINDOW w AS (PARTITION BY id ORDER BY __change_seq__, __src_ts__)
 )
 
 SELECT
-  id,
-  ${cols.join(", ")},
-  _change_seq,
-  _src_ts,
-  _valid_from                         AS valid_from,
-  _next_valid_from                    AS valid_to,
-  CAST(_is_last AS INT64)             AS is_current,
-  _is_deleted                         AS is_deleted,
-  IF(_is_seed, changing_columns,
-     IF(_prev IS NULL, NULL,
-        NULLIF(ARRAY_TO_STRING([
-          ${cols.map(c => `IF(TO_JSON_STRING(_prev.${c}) != TO_JSON_STRING(${c}), '${c}', NULL)`).join(",\n          ")}
-        ], ','), ''))
-  ) AS changing_columns
-FROM versioned
+  v.* EXCEPT (__valid_from__, _next_valid_from, __is_last__, __is_deleted__, _is_seed,
+              __prev_json__, __changing_columns__),
+  __valid_from__                        AS __valid_from__,
+  _next_valid_from                      AS __valid_to__,
+  CAST(__is_last__ AS INT64)            AS __is_current__,
+  __is_deleted__                        AS __is_deleted__,
+  IF(_is_seed, __changing_columns__,
+     IF(__prev_json__ IS NULL, NULL,
+        NULLIF(ARRAY_TO_STRING(ARRAY(
+          SELECT c
+          FROM UNNEST(cols) AS c
+          WHERE TO_JSON_STRING(__prev_json__[c]) != TO_JSON_STRING(TO_JSON(v)[c])
+        ), ','), ''))
+  ) AS __changing_columns__,
+  CURRENT_DATETIME() as etl_timestamp
+FROM versioned AS v

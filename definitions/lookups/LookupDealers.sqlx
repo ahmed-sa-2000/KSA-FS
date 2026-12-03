@@ -9,76 +9,63 @@ config {
 }
 
 pre_operations {
-    -- Capture the target checkpoint before processing
-    DECLARE previous_rowversion STRING DEFAULT (
+    DECLARE previous_ingestion_time TIMESTAMP;
+
+    SET previous_ingestion_time = (
         ${when(
             incremental(),
-            `SELECT COALESCE(MAX(rowversion), '')
+            `SELECT COALESCE(MAX(cdc_ingestion_time), TIMESTAMP '1970-01-01 00:00:00+00')
              FROM ${self()}`,
-            `SELECT CAST('' AS STRING)`
+            `SELECT TIMESTAMP '1970-01-01 00:00:00+00'`
         )}
     );
 
-    ---
-    --CALL `rifd-datascience-sa.Staging_Tables.update_watermark_with_retry`(
-    --    ['merchant_schema:dealers'],
-    --    FALSE
-    -- );
+    CREATE TEMP TABLE ranked_changes AS
+    WITH ranked AS (
+        SELECT
+            *,
+            _PARTITIONTIME AS cdc_ingestion_time,
+            datastream_metadata.change_type AS change_type,
+            datastream_metadata.change_sequence_number
+                AS change_sequence_number,
+            ROW_NUMBER() OVER (
+                PARTITION BY id
+                ORDER BY
+                    datastream_metadata.change_sequence_number DESC
+            ) AS rn
+        FROM ${ref("merchant_schema_dealers")}  -- must be the ingestion-time partitioned CDC table
+        -- Inclusive: the watermark's own hourly partition may still be filling.
+        -- Re-reading it is safe; the anti-join below skips applied changes.
+        WHERE _PARTITIONTIME >= previous_ingestion_time OR _PARTITIONTIME IS NULL
+    )
+    SELECT r.*
+    FROM ranked AS r
+    WHERE r.rn = 1;
+    -- ${when(incremental(), `
+    --     -- Skip changes the target already has (or is newer than).
+    --     AND NOT EXISTS (
+    --         SELECT 1
+    --         FROM ${self()} AS T
+    --         WHERE T.d_dealerid = r.id
+    --           AND T.rowversion >= r.change_sequence_number
+    --     )
+    -- `)};
+
 }
 
 post_operations {
-    -- Delete only dealers whose latest event in the new delta is a delete
     ${when(incremental(), `
         DELETE FROM ${self()} AS T
         WHERE EXISTS (
             SELECT 1
-            FROM (
-                SELECT
-                    id,
-                    datastream_metadata.change_type AS change_type,
-                    datastream_metadata.change_sequence_number
-                        AS change_sequence_number
-                FROM ${ref("int_dealers")}
-                WHERE datastream_metadata.change_sequence_number
-                    > previous_rowversion
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY id
-                    ORDER BY
-                        datastream_metadata.change_sequence_number DESC
-                ) = 1
-            ) AS S
+            FROM _SESSION.ranked_changes AS S
             WHERE S.id = T.d_dealerid
               AND S.change_type IN ('DELETE', 'UPDATE-DELETE')
               AND S.change_sequence_number > T.rowversion
         );
     `)}
 
-    ---
-    -- Mark watermark processing as completed
-    -- CALL `rifd-datascience-sa.Staging_Tables.update_watermark_with_retry`(
-    --    ['merchant_schema:dealers'],
-    --    TRUE
-    -- );
 }
-
--- Main incremental model query
-WITH ranked AS (
-    SELECT
-        *,
-        datastream_metadata.change_type AS change_type,
-        datastream_metadata.change_sequence_number
-            AS change_sequence_number,
-        ROW_NUMBER() OVER (
-            PARTITION BY id
-            ORDER BY
-                datastream_metadata.change_sequence_number DESC
-        ) AS rn
-    FROM ${ref("int_dealers")}
-    ${when(incremental(), `
-        WHERE datastream_metadata.change_sequence_number
-            > previous_rowversion
-    `)}
-)
 
 SELECT
     id AS d_dealerid,
@@ -90,11 +77,11 @@ SELECT
     Phone AS d_phone,
     Visible AS d_visible,
     change_sequence_number AS rowversion,
+    cdc_ingestion_time AS cdc_ingestion_time,
     createdby AS created_by,
     lastmodifiedby AS modified_by,
     createddate AS created_date,
     lastmodifieddate AS lastmodified_date,
     CURRENT_DATETIME() AS etl_timestamp
-FROM ranked
-WHERE rn = 1
-  AND change_type IN ('INSERT', 'UPDATE-INSERT', 'UPDATE')
+FROM _SESSION.ranked_changes
+WHERE change_type IN ('INSERT', 'UPDATE-INSERT', 'UPDATE')

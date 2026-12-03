@@ -1,3 +1,5 @@
+// Tables Dataform reads but does not own.
+const project = dataform.projectConfig.defaultDatabase; // rifd-datascience-sa
 
 const merchant_db_sources = [
   "int_dealers",
@@ -53,6 +55,26 @@ const onboarding_db_sources = [
     "ext_nafathstatuslookups"
 ]
 
+const cdc_tables = [
+    "credit_schema_evaluationresponses",
+    "loan_schema_deposits",
+    "loan_schema_installmentdetails",
+    "loan_schema_installmentitems",
+    "loan_schema_installments",
+    "loan_schema_purchaseorders",
+    "merchant_schema_dealers",
+    "merchant_schema_dealersstores",
+    "merchant_schema_merchantroles",
+    "merchant_schema_users",
+    "onboarding_schema_customeranswerdetails",
+    "onboarding_schema_customers",
+    "promotion_schema_promomerchants",
+    "promotion_schema_promotions",
+    "risk_schema_registrationwaitlist",
+    "settings_schema_loanslimiterrormessages",
+    "settings_schema_notificationcustomerloanavailables"
+];
+
 const credit_db_sources = [
     "int_evaluationresponses"
 ]
@@ -67,15 +89,31 @@ const settings_db_sources = [
 
 // Combine both arrays into a single list
 const allSources = [...merchant_db_sources,  ...loans_db_sources, 
-                    ...promotion_db_sources, ...onboarding_db_sources, 
-                    ...credit_db_sources,    ...risk_db_sources,
+                    ...promotion_db_sources, ...onboarding_db_sources,
+                    ...credit_db_sources, ...risk_db_sources,
                     ...settings_db_sources];
 allSources
   .filter(Boolean) // Drops any accidental empty strings, nulls, or undefined values
   .forEach((table) => {
     declare({
-      database: "rifd-datascience-sa",
+
+      database: project,
       schema: "aman_test",
       name: table,
     });
   });
+
+cdc_tables
+  .filter(Boolean) // Drops any accidental empty strings, nulls, or undefined values
+  .forEach((table) => {
+    declare({
+
+      database: project,
+      schema: "CDC_Tables",
+      name: table,
+    });
+  });
+
+// Health-check tables (created by DDL; NiFi writes hc_watermarks and the parquet files)
+declare({ database: project, schema: "aman_test", name: "hc_watermarks" });
+declare({ database: project, schema: "aman_test", name: "ext_hc_source_results" });

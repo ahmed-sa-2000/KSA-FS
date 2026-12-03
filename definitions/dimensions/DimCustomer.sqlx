@@ -16,20 +16,50 @@ config {
 }
 
 pre_operations {
-    DECLARE previous_rowversion STRING DEFAULT (
+    DECLARE previous_ingestion_time TIMESTAMP;
+
+
+
+    SET previous_ingestion_time = (
         ${when(
             incremental(),
-            `SELECT COALESCE(MAX(rowversion), '')
+            `SELECT COALESCE(MAX(cdc_ingestion_time), TIMESTAMP '1970-01-01 00:00:00+00')
              FROM ${self()}`,
-            `SELECT CAST('' AS STRING)`
+            `SELECT TIMESTAMP '1970-01-01 00:00:00+00'`
         )}
     );
 
-    ---
-    --CALL `rifd-datascience-sa.Staging_Tables.update_watermark_with_retry`(
-    --    ['onboarding_schema:customers'],
-    --    FALSE
-    --);
+
+    CREATE TEMP TABLE ranked_changes AS
+    WITH ranked AS (
+        SELECT
+            *,
+            _PARTITIONTIME AS cdc_ingestion_time,
+            datastream_metadata.change_type AS change_type,
+            datastream_metadata.change_sequence_number
+                AS change_sequence_number,
+            ROW_NUMBER() OVER (
+                PARTITION BY id
+                ORDER BY
+                    datastream_metadata.change_sequence_number DESC
+            ) AS rn
+        FROM ${ref("onboarding_schema_customers")}  -- must be the ingestion-time partitioned CDC table
+        -- Inclusive: the watermark's own hourly partition may still be filling.
+        -- Re-reading it is safe; the anti-join below skips applied changes.
+        WHERE _PARTITIONTIME >= previous_ingestion_time OR _PARTITIONTIME IS NULL 
+    )
+    SELECT r.*
+    FROM ranked AS r
+    WHERE r.rn = 1;
+    -- ${when(incremental(), `
+    --     -- Skip changes the target already has (or is newer than).
+    --     AND NOT EXISTS (
+    --         SELECT 1
+    --         FROM ${self()} AS T
+    --         WHERE T.c_id = r.id
+    --           AND T.rowversion >= r.change_sequence_number
+    --     )
+    -- `)};
 }
 
 post_operations {
@@ -37,51 +67,13 @@ post_operations {
         DELETE FROM ${self()} AS T
         WHERE EXISTS (
             SELECT 1
-            FROM (
-                SELECT
-                    id,
-                    datastream_metadata.change_type AS change_type,
-                    datastream_metadata.change_sequence_number
-                        AS change_sequence_number
-                FROM ${ref("int_customers")}
-                WHERE datastream_metadata.change_sequence_number
-                    > previous_rowversion
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY id
-                    ORDER BY
-                        datastream_metadata.change_sequence_number DESC
-                ) = 1
-            ) AS S
+            FROM _SESSION.ranked_changes AS S
             WHERE S.id = T.c_id
               AND S.change_type IN ('DELETE', 'UPDATE-DELETE')
               AND S.change_sequence_number > T.rowversion
         );
     `)}
-
-    ---
-    --CALL `rifd-datascience-sa.Staging_Tables.update_watermark_with_retry`(
-    --    ['onboarding_schema:customers'],
-    --    TRUE
-    --);
 }
-
-WITH ranked AS (
-    SELECT
-        *,
-        datastream_metadata.change_type AS change_type,
-        datastream_metadata.change_sequence_number
-            AS change_sequence_number,
-        ROW_NUMBER() OVER (
-            PARTITION BY id
-            ORDER BY
-                datastream_metadata.change_sequence_number DESC
-        ) AS rn
-    FROM ${ref("int_customers")}
-    ${when(incremental(), `
-        WHERE datastream_metadata.change_sequence_number
-            > previous_rowversion
-    `)}
-)
 
 SELECT
     c.id AS c_id,
@@ -154,10 +146,10 @@ SELECT
     CAST(c.benchmatrixpushlastattempt AS DATETIME) AS c_benchmatrixpushlastattempt,
     c.benchmatrixpushlasterror AS c_benchmatrixpushlasterror,
     c.complianceblockconfirmed AS c_complianceblockconfirmed,
-
     c.change_sequence_number AS rowversion,
+    c.cdc_ingestion_time AS cdc_ingestion_time,
     CURRENT_DATETIME() AS etl_timestamp
-FROM ranked AS c
+FROM _SESSION.ranked_changes AS c
     LEFT JOIN ${ref("LookupCustomerAddresses")} AS ca
         ON ca.customer_id = c.id
         AND ca.isprimary_address = TRUE
@@ -169,5 +161,4 @@ FROM ranked AS c
         ON nt.code = c.natheerstatus
     LEFT JOIN ${ref("LookupCustomerStatus")} AS cs
         ON cs.code = c.customerstatus
-WHERE c.rn = 1
-  AND c.change_type IN ('INSERT', 'UPDATE-INSERT', 'UPDATE')
+WHERE c.change_type IN ('INSERT', 'UPDATE-INSERT', 'UPDATE')

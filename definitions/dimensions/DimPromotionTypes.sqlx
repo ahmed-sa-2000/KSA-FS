@@ -10,19 +10,7 @@ config {
     }
 }
 
-/*
-pre_operations {
-  CALL
-    `rifd-datascience-sa.Staging_Tables.update_watermark_with_retry`( ['promotion_schema:promotiontypes'],
-      FALSE )
-}
 
-post_operations {
-  CALL
-    `rifd-datascience-sa.Staging_Tables.update_watermark_with_retry`( ['promotion_schema:promotiontypes'],
-      TRUE )
-}
-*/
 
 
 WITH config_agg AS (
@@ -57,9 +45,3 @@ FROM ${ref("ext_promotiontypes")} AS t
   LEFT JOIN config_agg AS c
     ON t.id = c.promotiontypeid 
 
-/*
-  ${when(incremental(),
-  `WHERE COALESCE(CAST(t.lastmodifieddate AS DATETIME), CAST(t.createddate AS DATETIME)) >=
-        (SELECT MAX(COALESCE(pt_lastmodifieddate, pt_createddate)) FROM ${self()})`
-)}
-*/
